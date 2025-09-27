@@ -1,26 +1,28 @@
-﻿using System;
+﻿using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using SurveyMonkey.Containers;
+using SurveyMonkey.Helpers;
+using SurveyMonkey.RequestSettings;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
-using SurveyMonkey.Containers;
-using SurveyMonkey.Helpers;
-using SurveyMonkey.RequestSettings;
+using System.Web;
 
 namespace SurveyMonkey
 {
     public partial class SurveyMonkeyApi : IDisposable, ISurveyMonkeyApi
     {
+        private readonly string _apiUrl = "https://api.surveymonkey.com";
+        private readonly string _apiKey;
         private readonly string _accessToken;
         private IWebClient _webClient;
         private DateTime _lastRequestTime = DateTime.MinValue;
         private readonly int _rateLimitDelay = 500;
         private readonly int[] _retrySequence = { 5, 30, 300, 900 };
-        private readonly string _baseAccessUrl = "https://api.surveymonkey.com";
         private int _requestsMade;
 
         /// <summary>
@@ -32,6 +34,29 @@ namespace SurveyMonkey
         {
             get { return _webClient.Proxy; }
             set { _webClient.Proxy = value; }
+        }
+
+        public SurveyMonkeyApi(ISurveyMonkeyApiSettings settings)
+        {
+            _webClient = settings.WebClient ?? new LiveWebClient();
+            _webClient.Encoding = Encoding.UTF8;
+            _apiKey = settings.ApiKey;
+            _accessToken = settings.AccessToken;
+
+            if (settings.RateLimitDelay.HasValue)
+            {
+                _rateLimitDelay = settings.RateLimitDelay.Value;
+            }
+
+            if (settings.RetrySequence != null)
+            {
+                _retrySequence = settings.RetrySequence;
+            }
+
+            if (string.IsNullOrEmpty(settings.ApiUrl))
+                _apiUrl = "https://api.surveymonkey.com/v3";
+            else
+                _apiUrl = settings.ApiUrl;
         }
 
         /// <param name="accessToken">The Access Token, representing either a private app's access token, or the long-lived token granted by an OAuth 2.0 flow.</param>
@@ -131,7 +156,7 @@ namespace SurveyMonkey
                 {
                     throw new ArgumentException($"Invalid url {accessUrl} given. Base access url must be a full url, eg \"https://api.eu.surveymonkey.com\"");
                 }
-                _baseAccessUrl = accessUrl;
+                _apiUrl = accessUrl;
             }
         }
 
@@ -153,6 +178,27 @@ namespace SurveyMonkey
             return JObject.Parse(result);
         }
 
+        private JToken MakeApiFormPostRequest(string endpoint, Verb verb, RequestData data)
+        {
+            RateLimit();
+            ResetWebClient();
+
+            var url = _apiUrl + endpoint;
+            _webClient.Headers.Add("Content-Type", "application/x-www-form-urlencoded");
+            if (!string.IsNullOrEmpty(_accessToken))
+                _webClient.Headers.Add("Authorization", "bearer " + _accessToken);
+
+            if (!String.IsNullOrEmpty(_apiKey))
+                _webClient.QueryString.Add("api_key", _apiKey);
+
+            string result = AttemptApiRequestWithRetry(url, Verb.POST, data);
+
+            _lastRequestTime = DateTime.UtcNow;
+
+            var parsed = JObject.Parse(result);
+            return parsed;
+        }
+
         private async Task<JToken> MakeApiGetRequestAsync(string endpoint, RequestData data)
         {
             return await MakeApiRequestAsync(endpoint, Verb.GET, data);
@@ -171,6 +217,22 @@ namespace SurveyMonkey
             return JObject.Parse(result);
         }
 
+        private async Task<JToken> MakeApiFormPostRequestAsync(string endpoint, Verb verb, RequestData data)
+        {
+            await RateLimitAsync();
+            ResetWebClient();
+            var url = _apiUrl + endpoint;
+            _webClient.Headers.Add("Content-Type", "application/x-www-form-urlencoded");
+            if (!string.IsNullOrEmpty(_accessToken))
+                _webClient.Headers.Add("Authorization", "bearer " + _accessToken);
+            if (!String.IsNullOrEmpty(_apiKey))
+                _webClient.QueryString.Add("api_key", _apiKey);
+            string result = await AttemptApiRequestWithRetryAsync(url, Verb.POST, data);
+            _lastRequestTime = DateTime.UtcNow;
+            var parsed = JObject.Parse(result);
+            return parsed;
+        }
+
         private void PrepareWebClientForRequest(Verb verb, RequestData data)
         {
             ResetWebClient();
@@ -187,20 +249,27 @@ namespace SurveyMonkey
 
         private string GetFullUrl(string endpoint)
         {
-            return $"{_baseAccessUrl}/v3{endpoint}";
+            return $"{_apiUrl}/v3{endpoint}";
         }
 
         private string AttemptApiRequestWithRetry(string url, Verb verb, RequestData data)
         {
+            // Decide once which function to use
+            Func<string, Verb, RequestData, string> attemptFunc;
+            if (!string.IsNullOrEmpty(_webClient.Headers.Get("Content-Type")) && _webClient.Headers.Get("Content-Type").Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
+                attemptFunc = AttemptApiFormPostRequest;
+            else
+                attemptFunc = AttemptApiRequest;
+
             if (_retrySequence == null || _retrySequence.Length == 0)
             {
-                return AttemptApiRequest(url, verb, data);
+                return attemptFunc(url, verb, data);
             }
             for (int attempt = 0; attempt <= _retrySequence.Length; attempt++)
             {
                 try
                 {
-                    return AttemptApiRequest(url, verb, data);
+                    return attemptFunc(url, verb, data);
                 }
                 catch (WebException webEx)
                 {
@@ -221,15 +290,22 @@ namespace SurveyMonkey
 
         private async Task<string> AttemptApiRequestWithRetryAsync(string url, Verb verb, RequestData data)
         {
+            // Decide once which function to use
+            Func<string, Verb, RequestData, Task<string>> attemptFunc;
+            if (!string.IsNullOrEmpty(_webClient.Headers.Get("Content-Type")) && _webClient.Headers.Get("Content-Type").Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
+                attemptFunc = AttemptApiFormPostRequestAsync;
+            else
+                attemptFunc = AttemptApiRequestAsync;
+
             if (_retrySequence == null || _retrySequence.Length == 0)
             {
-                return await AttemptApiRequestAsync(url, verb, data);
+                return await attemptFunc(url, verb, data);
             }
             for (int attempt = 0; attempt <= _retrySequence.Length; attempt++)
             {
                 try
                 {
-                    return await AttemptApiRequestAsync(url, verb, data);
+                    return await attemptFunc(url, verb, data);
                 }
                 catch (WebException webEx)
                 {
@@ -314,6 +390,54 @@ namespace SurveyMonkey
                 return await _webClient.DownloadStringTaskAsync(url);
             }
             return await _webClient.UploadStringTaskAsync(url, verb.ToString(), JsonConvert.SerializeObject(data));
+        }
+
+        private string AttemptApiFormPostRequest(string url, Verb verb, RequestData data)
+        {
+            _requestsMade++;
+
+            if (verb == Verb.GET)
+            {
+                return _webClient.DownloadString(url);
+            }
+            var json = JsonConvert.SerializeObject(data);
+            var dict = JsonConvert.DeserializeObject<Dictionary<string, string>>(json);
+            StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<string, string> kvp in dict)
+            {
+                if (!string.IsNullOrEmpty(kvp.Key) && !string.IsNullOrEmpty(kvp.Value))
+                {
+                    if (sb.Length > 0) sb.Append('&');
+                    sb.Append(HttpUtility.UrlEncode(kvp.Key));
+                    sb.Append('=');
+                    sb.Append(HttpUtility.UrlEncode(kvp.Value));
+                }
+            }
+            return _webClient.UploadString(url, verb.ToString(), sb.ToString());
+        }
+
+        private async Task<string> AttemptApiFormPostRequestAsync(string url, Verb verb, RequestData data)
+        {
+            _requestsMade++;
+
+            if (verb == Verb.GET)
+            {
+                return _webClient.DownloadString(url);
+            }
+            var json = JsonConvert.SerializeObject(data);
+            var dict = JsonConvert.DeserializeObject<Dictionary<string, string>>(json);
+            StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<string, string> kvp in dict)
+            {
+                if (!string.IsNullOrEmpty(kvp.Key) && !string.IsNullOrEmpty(kvp.Value))
+                {
+                    if (sb.Length > 0) sb.Append('&');
+                    sb.Append(HttpUtility.UrlEncode(kvp.Key));
+                    sb.Append('=');
+                    sb.Append(HttpUtility.UrlEncode(kvp.Value));
+                }
+            }
+            return await _webClient.UploadStringTaskAsync(url, verb.ToString(), sb.ToString());
         }
 
         private void RateLimit()

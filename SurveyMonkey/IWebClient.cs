@@ -5,7 +5,7 @@ using System.Threading.Tasks;
 
 namespace SurveyMonkey
 {
-    internal interface IWebClient
+    public interface IWebClient
     {
         WebHeaderCollection Headers { get; set; }
         NameValueCollection QueryString { get; set; }
