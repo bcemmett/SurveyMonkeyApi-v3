@@ -24,6 +24,7 @@ namespace SurveyMonkey.Containers
         public ResponseStatus? ResponseStatus { get; set; }
         public CollectionMode? CollectionMode { get; set; }
         public string IpAddress { get; set; }
+        public string Language { get; set; }
         public long? RecipientId { get; set; }
 
         /*
